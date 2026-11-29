@@ -7,7 +7,9 @@ been applied Homex runs the animation.
 
 Animation modes:
   * ``fade_out``: each chosen light starts at its own colour + brightness,
-    then all fade progressively to off over ``duration`` seconds.
+    then all fade progressively over ``duration`` seconds: every light
+    reaches the lowest level at the same time whatever its start, then all
+    are turned off (and turned off again a moment later if one missed it).
   * ``fade_in``: each chosen light starts barely on (1 %) in its own colour,
     then all rise progressively to their own brightness over ``duration``
     seconds, and stay on.
@@ -124,6 +126,9 @@ MAX_DURATION_S = 6 * 3600
 START_DELAY_S = 2.0
 # Step interval bounds: ~100 steps over the duration, kept between these.
 MIN_STEP_S = 2.0
+# After a fade out's final turn_off: look again, a light still on is turned
+# off once more (Zigbee commands get lost).
+OFF_CHECK_S = 5.0
 MAX_STEP_S = 30.0
 
 
@@ -301,6 +306,11 @@ class Fade:
         self._timer = None
         self._unsub_lights = None
         self._released: set[str] = set()
+        # entity_id -> the last brightness commanded (0-255; 0 = off), and
+        # the one before (a light reports its way down between the two).
+        self._level: dict[str, int] = {}
+        self._previous: dict[str, int] = {}
+        self._off_check = None
         self.running = False
 
     @property
@@ -347,6 +357,9 @@ class Fade:
         if not gone and self._controller.is_self_context(event.context):
             return
         entity_id = event.data.get("entity_id")
+        by_user = event.context is not None and event.context.user_id is not None
+        if not gone and not by_user and not self._changed_externally(entity_id, new):
+            return
         if entity_id in self._lights:
             self._lights.remove(entity_id)
             self._released.add(entity_id)
@@ -357,6 +370,20 @@ class Fade:
         if not self._lights:
             self.cancel()
 
+    def _changed_externally(self, entity_id: str, new) -> bool:
+        """A state change not stamped with our context: someone else's, or
+        just the light reporting our own command late (a state written more
+        than a few seconds after our call gets a fresh context). Only a real
+        departure from the fade counts: turned off, or brighter than what
+        we last sent."""
+        if new.state == "off":
+            return self._level.get(entity_id) != 0
+        sent = self._level.get(entity_id)
+        bri = new.attributes.get("brightness")
+        if sent is None or bri is None:
+            return False
+        return float(bri) > max(sent, self._previous.get(entity_id, sent)) + 12
+
     @callback
     def _tick(self, _now=None) -> None:
         self._timer = None
@@ -365,25 +392,66 @@ class Fade:
             return
         elapsed = time.monotonic() - self._t0
         remaining = self._duration - elapsed
-        transition = {"transition": max(0, round(remaining))} if remaining > 1 else {}
         if remaining <= self._step:
-            # Last step: the rest of the way (to off, or to full level).
+            # Last step: the rest of the way, every light together.
+            transition = max(0.0, round(remaining, 1))
             if self._rising:
-                self._set_levels(1.0, transition)
-            else:
-                self._call("turn_off", transition)
-            self._finish()
+                self._set_levels(1.0, {"transition": transition} if transition >= 1 else {})
+                self._finish()
+                return
+            # Down to the lowest level, then off once there.
+            if transition >= 1:
+                self._set_levels(0.0, {"transition": transition})
+            self._timer = async_call_later(self.hass, transition, self._turn_off)
             return
         done = (elapsed + self._step) / self._duration
         self._set_levels(done if self._rising else 1 - done, {"transition": self._step})
         self._timer = async_call_later(self.hass, self._step, self._tick)
 
+    @callback
+    def _turn_off(self, _now=None) -> None:
+        """Fade out reached 0: the lights off (checked again a moment later:
+        a light that missed the command is turned off once more)."""
+        self._timer = None
+        if not self.running or not self._lights:
+            self.cancel()
+            return
+        lights = list(self._lights)
+        for entity_id in lights:
+            self._level[entity_id] = 0
+        self._call("turn_off", {}, lights)
+        self._finish()
+
+        @callback
+        def _check(_now=None) -> None:
+            self._off_check = None
+            # Still on at the lowest level: it missed the off (a light
+            # turned on meanwhile, by a scene or by hand, is brighter).
+            still = [
+                e for e in lights
+                if (st := self.hass.states.get(e)) is not None and st.state == "on"
+                and (st.attributes.get("brightness") or 0) <= 3
+            ]
+            if still:
+                _LOGGER.debug(
+                    "[%s] fade_out '%s': %s still on, off again",
+                    self._controller.room_id, self.key, still,
+                )
+                self._call("turn_off", {}, still)
+
+        self._off_check = async_call_later(self.hass, OFF_CHECK_S, _check)
+
     def _set_levels(self, ratio: float, extra: dict) -> None:
-        """Every light to ``ratio`` of its own level (at least 1)."""
+        """Every light at ``ratio`` of the way between the lowest level (1)
+        and its own level: whatever their own level, the lights reach the
+        lowest level (fade out) or their level (fade in) together."""
         # Lights sharing a target level go in one call.
         by_level: dict[int, list[str]] = {}
         for entity_id in self._lights:
-            level = max(1, round(self._start[entity_id] * ratio))
+            start = max(1.0, self._start[entity_id])
+            level = max(1, round(1 + (start - 1) * ratio))
+            self._previous[entity_id] = self._level.get(entity_id, round(start))
+            self._level[entity_id] = level
             by_level.setdefault(level, []).append(entity_id)
         for level, ids in by_level.items():
             self._call("turn_on", {"brightness": level, **extra}, ids)
@@ -449,6 +517,11 @@ class PixelPlayer(Fade):
         self._sent_at: dict[str, float] = {}  # when (monotonic)
         self._skipped = 0  # commands dropped for lack of budget
         self._color: set[str] = set()
+
+    def _changed_externally(self, entity_id: str, new) -> bool:
+        # Frames change every light all the time: any change not stamped
+        # with our context is someone else's.
+        return True
 
     @property
     def ends_at(self) -> float | None:
