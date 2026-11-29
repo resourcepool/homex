@@ -66,6 +66,17 @@ export class HomexSceneDialog extends LitElement {
   @state() private _videoError = "";
   @state() private _pixelDirty = false; // zones/interval/video changed → resample
   @state() private _progress: number | null = null; // sampling progress 0-1
+  // ---- live preview: the room's lights show the settings being edited ----
+  @state() private _preview = (() => {
+    try {
+      return localStorage.getItem("homex_scene_preview") !== "off";
+    } catch {
+      return true;
+    }
+  })();
+  private _previewSub: Promise<() => Promise<void>> | null = null;
+  private _previewTimer: number | undefined;
+  private _previewFailed = false; // backend refused: no retry until reopened
 
   static styles = [
     sharedStyles,
@@ -164,6 +175,18 @@ export class HomexSceneDialog extends LitElement {
         color: var(--secondary-text-color);
         margin: 4px 0 8px;
       }
+      .preview {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 8px 0 12px;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      .preview .hint {
+        display: block;
+        margin: 2px 0 0;
+      }
       .err {
         color: var(--error-color, #db4437);
         font-size: 12px;
@@ -203,15 +226,94 @@ export class HomexSceneDialog extends LitElement {
             }),
           };
       this._busy = false;
+      this._previewFailed = false;
       this._resetVideo();
       if (anim?.mode === "pixel" && anim.video_id) this._loadVideo(anim.video_id);
     }
     if (changed.has("open") && !this.open) this._resetVideo();
   }
 
+  updated() {
+    if (this._previewWanted) {
+      if (!this._previewSub) this._startPreview();
+      this._schedulePreview();
+    } else if (this._previewSub) {
+      this._stopPreview();
+    }
+  }
+
   disconnectedCallback() {
     super.disconnectedCallback();
     this._resetVideo();
+    this._stopPreview();
+  }
+
+  /** Live preview: a dynamic scene being edited, whose light settings are
+   * shown (fades; a pixel scene's end state when it plays once). */
+  private get _previewWanted(): boolean {
+    return (
+      this.open &&
+      this._preview &&
+      !this._previewFailed &&
+      this._dynamic &&
+      !!this.room &&
+      (this._anim.mode !== "pixel" || this._anim.loop === "once") &&
+      this._anim.lights.length > 0
+    );
+  }
+
+  private _startPreview() {
+    this._lastPreview = "";
+    // A subscription: unsubscribing (or the browser going away) puts the
+    // lights back as they were before the preview.
+    this._previewSub = this.hass.connection.subscribeMessage(() => undefined, {
+      type: "homex/scene/preview/start",
+      room_id: this.room.room_id,
+    });
+    this._previewSub!.catch(() => {
+      this._previewSub = null;
+      this._previewFailed = true;
+    });
+  }
+
+  private _stopPreview() {
+    window.clearTimeout(this._previewTimer);
+    const sub = this._previewSub;
+    this._previewSub = null;
+    sub?.then((unsub) => unsub()).catch(() => undefined);
+  }
+
+  private _lastPreview = "";
+  private _schedulePreview() {
+    const payload = JSON.stringify([this._anim.lights, this._anim.mode]);
+    if (payload === this._lastPreview && this._previewSub) return;
+    this._lastPreview = payload;
+    window.clearTimeout(this._previewTimer);
+    const sub = this._previewSub;
+    this._previewTimer = window.setTimeout(async () => {
+      try {
+        await sub;
+        if (sub !== this._previewSub) return;
+        await this.hass.callWS({
+          type: "homex/scene/preview/set",
+          room_id: this.room.room_id,
+          lights: this._anim.lights,
+          others_off: this._anim.mode !== "pixel",
+        });
+      } catch {
+        /* preview is best effort */
+      }
+    }, 250);
+  }
+
+  private _setPreview(on: boolean) {
+    this._preview = on;
+    this._lastPreview = "";
+    try {
+      localStorage.setItem("homex_scene_preview", on ? "on" : "off");
+    } catch {
+      /* private mode: not remembered */
+    }
   }
 
   private _resetVideo() {
@@ -447,6 +549,20 @@ export class HomexSceneDialog extends LitElement {
     const a = this._anim;
     return html`
       <div class="hint">${t("sceneDialog.dynamic_hint")}</div>
+      <label class="preview">
+        <span class="toggle ${this._preview ? "on" : ""}">
+          <input
+            type="checkbox"
+            .checked=${this._preview}
+            @change=${(e: Event) => this._setPreview((e.target as HTMLInputElement).checked)}
+          />
+          <span class="knob"></span>
+        </span>
+        <span>
+          ${t("sceneDialog.live_preview")}
+          <span class="hint">${t("sceneDialog.live_preview_hint")}</span>
+        </span>
+      </label>
       <homex-select
         label=${t("sceneDialog.animation")}
         .value=${a.mode}
