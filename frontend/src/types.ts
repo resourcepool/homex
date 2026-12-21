@@ -400,6 +400,7 @@ export interface HeatingSystem {
   circulator?: string;
   forced?: boolean; // manual force, driven by switch.homex_system_<id>_force
   min_runtime?: number; // minutes
+  on_demand?: boolean; // start the circulator on each new heating demand (default true)
   rules?: CirculationRule[];
 }
 

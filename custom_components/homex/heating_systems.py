@@ -17,7 +17,11 @@ both floored at 0 (a negative gap means nothing to catch up).
 It asks for circulation once gap >= delta and stops asking once
 gap < tolerance (hysteresis in between). The circulator runs while any rule
 asks for it AND the heating demands heat (the system's scope needs heat,
-heating enabled globally). Its manual force, a Homex switch
+heating enabled globally). Its "respond to heating demands" option (on by
+default, "on_demand") starts it too as soon as a new heating demand appears:
+a radiator valve of its scope starts heating (hvac_action turns "heating").
+That start holds for the minimal runtime (at least KICK_MIN_S), then the
+rules decide again. Its manual force, a Homex switch
 (switch.homex_system_<id>_force, persisted in the store as "forced"), runs
 it whatever the rules and the demand, while heating is enabled globally. Once started it runs at least min_runtime minutes,
 whatever stops it.
@@ -130,6 +134,9 @@ GLOBAL = "global"
 NEEDED_PREFIX = "binary_sensor.homex_heating_needed"
 DRIVEN_TYPES = ("boiler", "buffer_tank")
 ENTITY_PREFIX = "homex_system_"
+# A start on a new heating demand runs at least this long (seconds), even
+# with no minimal runtime.
+KICK_MIN_S = 60
 def system_entity_keys(
     hass: HomeAssistant, system: dict
 ) -> dict[str, list[tuple[str, str]]]:
@@ -180,6 +187,10 @@ class HeatingSystems:
         self._rules_on: dict[str, list[bool]] = {}
         self._started: dict[str, float] = {}
         self._timers: dict[str, object] = {}
+        # Buffer tanks with a new heating demand to answer (consumed by the
+        # next drive pass), and the hold (s) of a run started by one.
+        self._kicks: set[str] = set()
+        self._hold: dict[str, float] = {}
         # Last computed status per system (read by the entities).
         self.status: dict[str, dict] = {}
         # Exposed entities: per platform, its add callback and its entities
@@ -205,6 +216,7 @@ class HeatingSystems:
         for cancel in self._timers.values():
             cancel()
         self._timers.clear()
+        self._kicks.clear()
         if self._tick_unsub:
             self._tick_unsub()
             self._tick_unsub = None
@@ -301,8 +313,13 @@ class HeatingSystems:
         circ = self.hass.states.get(system.get("circulator") or "")
         if circ is None or circ.state != "on":
             return 0
+        return max(0.0, round(self._min_s(system) - (time.monotonic() - self._started[sid])))
+
+    def _min_s(self, system: dict) -> float:
+        """The current run's minimal runtime (s): the system's, or longer
+        when a new heating demand started it."""
         min_s = float(system.get("min_runtime") or 0) * 60
-        return max(0.0, round(min_s - (time.monotonic() - self._started[sid])))
+        return max(min_s, self._hold.get(system["id"], 0))
 
     async def async_set_forced(self, sid: str, on: bool) -> None:
         """The buffer tank's manual force switch: persist it, then re-drive."""
@@ -317,6 +334,9 @@ class HeatingSystems:
     @callback
     def _on_state(self, event: Event) -> None:
         entity_id = event.data.get("entity_id", "")
+        if entity_id.startswith("climate.") and self._new_demand(event):
+            self.hass.async_create_task(self.async_update())
+            return
         watched = set()
         for s in self._systems():
             watched.add(s.get("contact"))
@@ -326,6 +346,35 @@ class HeatingSystems:
         watched.discard("")
         if entity_id.startswith(NEEDED_PREFIX) or entity_id in watched:
             self.hass.async_create_task(self.async_update())
+
+    @callback
+    def _new_demand(self, event: Event) -> bool:
+        """A radiator valve starts heating: flag the buffer tanks answering
+        heating demands whose scope holds it. Whether one was flagged."""
+        new = event.data.get("new_state")
+        old = event.data.get("old_state")
+        if new is None or new.attributes.get("hvac_action") != "heating":
+            return False
+        if old is not None and old.attributes.get("hvac_action") == "heating":
+            return False
+        zones = zones_manager(self.hass)
+        flagged = False
+        for system in self._systems():
+            if (
+                system.get("type") != "buffer_tank"
+                or not system.get("circulator")
+                or not system.get("on_demand", True)
+            ):
+                continue
+            scope = system.get("zones") or [GLOBAL]
+            if any(zones.in_scope(event.data["entity_id"], None if z == GLOBAL else z) for z in scope):
+                self._kicks.add(system["id"])
+                flagged = True
+                _LOGGER.debug(
+                    "Homex heating: %s: new heating demand from %s",
+                    system.get("name"), event.data["entity_id"],
+                )
+        return flagged
 
     def demand(self, system: dict) -> bool:
         """Whether the system's scope (global, or any of its zones) needs heat;
@@ -471,11 +520,22 @@ class HeatingSystems:
         if st is None or st.state in ("unknown", "unavailable"):
             return
         status = self.tank_status(system)
+        # A new heating demand starts the circulator once (then the minimal
+        # runtime holds it); it is only answered while heat is demanded.
+        kick = sid in self._kicks and system.get("on_demand", True)
+        self._kicks.discard(sid)
+        kick = kick and status["demand"]
         # demand(): heating enabled globally and its scope needs heat.
-        want = status["forced"] or (status["demand"] and any(status["rules"]))
+        want = status["forced"] or (status["demand"] and (any(status["rules"]) or kick))
         status["want"] = want
+        status["kick"] = kick
         self.status[sid] = status
         running = st.state == "on"
+        if kick:
+            # The run lasts at least the minimal runtime from now.
+            self._hold[sid] = KICK_MIN_S
+            if running:
+                self._started[sid] = time.monotonic()
         await self._async_drive_circulator(system, status, want, running)
 
     async def _async_drive_circulator(
@@ -488,13 +548,14 @@ class HeatingSystems:
             self._started[sid] = time.monotonic()
         if not running:
             self._started.pop(sid, None)
+            if not want:
+                self._hold.pop(sid, None)
         if running == want:
             return
         if running and not want:
             # Every stop waits for the minimal runtime, whatever asks for it
             # (rules satisfied, no heat demand, heating disabled).
-            min_s = float(system.get("min_runtime") or 0) * 60
-            left = min_s - (time.monotonic() - self._started.get(sid, 0))
+            left = self._min_s(system) - (time.monotonic() - self._started.get(sid, 0))
             if left > 0:
                 self._schedule(sid, left)
                 return
@@ -506,11 +567,12 @@ class HeatingSystems:
             self._started[sid] = time.monotonic()
         else:
             self._started.pop(sid, None)
+            self._hold.pop(sid, None)
         _LOGGER.info(
-            "Homex heating: %s circulator %s → %s (forced %s, rules %s, demand %s, "
-            "setpoint %s, tank %s, flow %s, return %s)",
+            "Homex heating: %s circulator %s → %s (forced %s, rules %s, new demand %s, "
+            "demand %s, setpoint %s, tank %s, flow %s, return %s)",
             system.get("name"), circulator, "on" if want else "off", status["forced"],
-            status["rules"],
+            status["rules"], status.get("kick", False),
             status["demand"], status["setpoint"], status["tank"], status["flow"],
             status["return"],
         )
@@ -614,6 +676,8 @@ def _clean_tank(hass: HomeAssistant, sid: str, name: str, raw: dict) -> dict:
         "circulator": circulator,
         # Runtime state of the force switch, kept across saves (see the WS).
         "forced": bool(raw.get("forced")),
+        # Start the circulator on each new heating demand (default on).
+        "on_demand": bool(raw.get("on_demand", True)),
         "min_runtime": min_runtime,
         "rules": rules,
         "zones": _clean_zones(raw),

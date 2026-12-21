@@ -69,6 +69,7 @@ export class HomexHeatingSystemEditor extends LitElement {
   @state() private _contact = "";
   @state() private _zones: string[] = [GLOBAL];
   @state() private _aggressive = false;
+  @state() private _onDemand = true;
   @state() private _tank: Record<TankKey, string> = {
     setpoint_sensor: "",
     tank_sensor: "",
@@ -196,6 +197,7 @@ export class HomexHeatingSystemEditor extends LitElement {
       };
       this._circulator = s?.circulator ?? "";
       this._minRuntime = String(s?.min_runtime ?? 5);
+      this._onDemand = s?.on_demand ?? true;
       this._rules = (s?.rules ?? []).map((r) => ({
         type: LEGACY_RULES[r.type] ?? r.type,
         delta: String(r.delta),
@@ -307,6 +309,7 @@ export class HomexHeatingSystemEditor extends LitElement {
             min_runtime: parseFloat(this._minRuntime) || 0,
             zones: this._zones,
             aggressive: this._aggressive,
+            on_demand: this._onDemand,
             rules: this._rules.map(
               (r): CirculationRule => ({
                 type: r.type,
@@ -523,6 +526,13 @@ export class HomexHeatingSystemEditor extends LitElement {
 
       <div class="section">${t("heatingSystemEditor.rules")}</div>
       <p class="hint">${t("heatingSystemEditor.rules_hint")}</p>
+      <div class="checks">
+        <label>
+          ${toggleSwitch(this._onDemand, (on) => (this._onDemand = on))}
+          ${t("heatingSystemEditor.on_demand")}
+        </label>
+      </div>
+      <p class="hint">${t("heatingSystemEditor.on_demand_hint")}</p>
       ${this._rules.map((r, i) => this._renderRule(r, i))}
       <div class="rule-add">
         ${(Object.keys(RULES) as RuleType[])

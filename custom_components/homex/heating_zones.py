@@ -409,6 +409,28 @@ class HeatingZones:
     def heating_needed(self, zone_id: str | None) -> tuple[bool, list[str]]:
         """Whether a radiator valve heats in the zone (None: anywhere), and
         the rooms where one does."""
+        heating = sorted({room_id for room_id, _ in self.heating_valves(zone_id)})
+        return bool(heating), heating
+
+    def in_scope(self, valve: str, zone_id: str | None) -> bool:
+        """Whether a radiator valve (climate entity) belongs to the zone
+        (None: any zone)."""
+        test = self._zone_test(zone_id)
+        return any(v == valve and test(r) for r, v in self._room_valves())
+
+    def heating_valves(self, zone_id: str | None) -> list[tuple[str, str]]:
+        """(room_id, valve) of the zone's radiator valves that heat."""
+        test = self._zone_test(zone_id)
+        return [
+            (room_id, valve)
+            for room_id, valve in self._room_valves()
+            if test(room_id)
+            and (st := self.hass.states.get(valve)) is not None
+            and st.attributes.get("hvac_action") == "heating"
+        ]
+
+    def _zone_test(self, zone_id: str | None):
+        """A room_id -> bool test: the room belongs to the zone."""
         doc = self.hass.data[DOMAIN][STORE_DATA]
         zones = doc.get("zones", [])
         listed = {r for z in zones for r in z.get("rooms", [])}
@@ -421,16 +443,7 @@ class HeatingZones:
                 return room_id not in listed
             return zone is not None and room_id in zone.get("rooms", [])
 
-        heating = sorted(
-            {
-                room_id
-                for room_id, valve in self._room_valves()
-                if in_zone(room_id)
-                and (st := self.hass.states.get(valve)) is not None
-                and st.attributes.get("hvac_action") == "heating"
-            }
-        )
-        return bool(heating), heating
+        return in_zone
 
     # -- Triggers -----------------------------------------------------------
 
