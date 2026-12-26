@@ -1,7 +1,8 @@
 /** The room detail modal of homex-room-tile: climate readings with their
  * sensors, heating (room switch, setpoint override, valves) and shutters,
  * per what the room has. Appended to document.body (outside dashboards'
- * stacking contexts). */
+ * stacking contexts). A climate reading tapped opens its sensor's history
+ * (Home Assistant's more-info dialog). */
 import { LitElement, css, html, nothing, type PropertyValues } from "lit";
 import { property, state } from "lit/decorators.js";
 import {
@@ -135,6 +136,17 @@ export class HomexRoomDetail extends LitElement {
     this.hass.callService("cover", service, { entity_id, ...data });
   }
 
+  /** A metric's history graph: Home Assistant's more-info dialog of the
+   * room's sensor. The modal closes first (it would cover the dialog). */
+  private _history(entityId: string) {
+    const root = document.querySelector("home-assistant");
+    if (!root || !this.hass.states[entityId]) return;
+    this.close();
+    root.dispatchEvent(
+      new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true })
+    );
+  }
+
   // -- Sections ---------------------------------------------------------------
 
   /** The room's climate on 3 lines at most: temperature · humidity, CO₂,
@@ -149,12 +161,16 @@ export class HomexRoomDetail extends LitElement {
       const unit = key === "humidity" ? "%" : (val.unit ?? "");
       const lvl = m.air ? airLevel(m.air, val.value).level : undefined;
       const label = m.air ? m.label : t(m.label);
-      return html`<span class="item" title=${label}>
+      return html`<button
+        class="item"
+        title=${t("cardRoomDetail.history", { label })}
+        @click=${() => this._history(`sensor.homex_${room}_${key}`)}
+      >
         <span class="micon">${icon(m.path)}</span>
         ${m.air === "pm25" || m.air === "pm10" ? html`<span class="tag">${m.label.slice(2)}</span>` : nothing}
         <span class="mvalue">${fmt(this.hass, val.value, m.digits, key === "temperature" ? 1 : 0)} ${unit}</span>
         ${lvl !== undefined ? html`<span class="pill l${lvl}">${levelName(lvl)}</span>` : nothing}
-      </span>`;
+      </button>`;
     };
     const lines = [
       [item("temperature"), item("humidity")],
@@ -478,6 +494,20 @@ export class HomexRoomDetail extends LitElement {
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      /* A button (opens the history graph) that looks like the text. */
+      font: inherit;
+      color: inherit;
+      background: none;
+      border: none;
+      padding: 2px 4px;
+      margin: -2px -4px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .item:hover,
+    .item:focus-visible {
+      background: var(--secondary-background-color, rgba(127, 127, 127, 0.12));
+      outline: none;
     }
     .tag {
       font-size: 10px;
